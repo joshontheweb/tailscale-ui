@@ -3,6 +3,8 @@
 A menu bar menu for the Homebrew (command-line) Tailscale on macOS, made to
 look and work like the Tailscale Mac app's menu.
 
+![The menu: a Connected switch, the account, This Device, Network Devices, Exit Nodes, Settings, Admin Console](screenshot.png)
+
 The Homebrew Tailscale runs `tailscaled` as a system service, so a Mac joins
 the tailnet at boot, before anyone logs in. That suits a headless or shared
 machine, but it has no menu bar icon. This is one for it.
