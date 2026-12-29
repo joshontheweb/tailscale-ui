@@ -24,7 +24,10 @@ import textwrap
 import zlib
 from datetime import datetime, timezone
 
-TAILSCALE = "/opt/homebrew/bin/tailscale"
+# Homebrew's tailscale: /opt/homebrew on Apple silicon, /usr/local on Intel.
+# Not looked up on PATH: an app started at login has neither folder on it.
+TAILSCALE = next((p for p in ("/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale")
+                  if os.path.exists(p)), "/opt/homebrew/bin/tailscale")
 ME = os.path.realpath(__file__)
 ADMIN = "https://login.tailscale.com/admin/machines"
 
