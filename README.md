@@ -80,3 +80,7 @@ plugin folder. There the switch is a picture, and a click on the line flips it.
 - Intel Macs.
 
 Menu labels follow the Tailscale Mac app, version 1.106.4.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
