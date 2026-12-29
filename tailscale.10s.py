@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 TAILSCALE = next((p for p in ("/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale")
                   if os.path.exists(p)), "/opt/homebrew/bin/tailscale")
 ME = os.path.realpath(__file__)
-ADMIN = "https://login.tailscale.com/admin/machines"
+ADMIN = "https://console.tailscale.com/admin/machines"
 
 
 def run(*args, timeout=8):
