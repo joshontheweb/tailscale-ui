@@ -21,8 +21,10 @@ Not affiliated with or endorsed by Tailscale.
 - **This Device** and **Network Devices**: your own machines first, then a
   submenu per other owner. Offline ones are grey, with when they were last
   seen. A click copies the address.
-- **Exit Nodes**: pick one (with the recommended one), Allow Local Network
-  Access, Run as Exit Node.
+- **Exit Nodes**: choosing one is [blocked for now](#exit-nodes-are-blocked-for-now).
+  Turn off one that is on, Allow Local Network Access, Run as Exit Node.
+- **Repair Internet Connection…**: shown, with a warning sign in the menu bar,
+  only when the Mac has lost its route to the internet.
 - **Settings**: incoming connections, DNS, subnets.
 - **Open Tailscale Window…**: a window, after the Mac app's, for looking
   through the tailnet (below).
@@ -44,12 +46,29 @@ Not affiliated with or endorsed by Tailscale.
   relayed), tags and key expiry.
 - **Ping** a machine, or **send it files** with Taildrop: the Send File…
   button, or drop files on its details.
-- **Exit Nodes**: searchable, with the recommended one marked. The play button
-  sends all traffic through a node; stop ends that.
+- **Exit Nodes**: searchable. The play button, which sends all traffic through
+  a node, is [disabled for now](#exit-nodes-are-blocked-for-now); stop works.
 - The foot of the sidebar shows the connection and any of Tailscale's health
   warnings.
 
 The Mac app's mini player and its debug window are not here.
+
+## Exit nodes are blocked for now
+
+The Homebrew Tailscale deletes the Mac's own default route when an exit node is
+turned off, or when Tailscale is disconnected while using one
+([tailscale#21395](https://github.com/tailscale/tailscale/issues/21395)). The
+Mac then has no internet, even with Tailscale off. Until a release has the fix
+([#23334](https://github.com/tailscale/tailscale/pull/23334)), this menu does
+not turn exit nodes on.
+
+One can still be turned on with the `tailscale` command. The menu then warns
+before anything that turns it off, and offers the repair if the route goes.
+The repair puts the route back with the router address macOS has on record, or
+renews DHCP if there is none, and asks for an administrator's password.
+
+To offer exit nodes again, set `EXIT_NODE_BUG = ""` in `tailscale.10s.py` and
+run `./install.sh`.
 
 ## Requirements
 
@@ -82,8 +101,8 @@ removes the app and its login entry.
 - `tailscale.10s.py` prints the menu as text, in
   [SwiftBar](https://swiftbar.app)'s plugin format. A click on a line runs the
   script again with an action (`up`, `down`, `exit ADDRESS`,
-  `set FLAG true|false`, `copy ADDRESS`, `switch ID`, `login`, `logout`). It
-  only ever calls the `tailscale` command.
+  `set FLAG true|false`, `copy ADDRESS`, `switch ID`, `login`, `logout`,
+  `repair`). Everything but `repair` is done with the `tailscale` command.
 - `TailscaleMenu.swift` is a small menu bar app that runs the script every 10
   seconds and draws what it prints. It exists because SwiftBar can only put
   text and pictures in a menu, and the Connected line should be a switch that
@@ -100,6 +119,7 @@ plugin folder. There the switch is a picture, and a click on the line flips it.
 ## Not tested
 
 - The Mullvad part of the exit-node menu (needs the Mullvad add-on).
+- Repairing a route that was really lost.
 - Switching between accounts (written against one signed-in account).
 - Sending files with Taildrop from the window.
 - Intel Macs: nothing in it is specific to Apple silicon, but it has not been run on one.

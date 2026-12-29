@@ -11,16 +11,20 @@ Tailscale Menu (TailscaleMenu.swift) or SwiftBar runs this file every 10
 seconds and draws what it prints. A click on a menu line runs this same file with an action
 as its arguments (see ACTIONS at the bottom).
 
-It only calls the `tailscale` command. Changing settings works without
-sudo because tailscaled lets members of the Mac's admin group do so.
+Changing settings only calls the `tailscale` command. It works without sudo
+because tailscaled lets members of the Mac's admin group do so. The one thing
+that needs a password is repairing the internet connection (see below).
 """
 import base64
+import ipaddress
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
 import textwrap
+import time
 import zlib
 from datetime import datetime, timezone
 
@@ -30,6 +34,15 @@ TAILSCALE = next((p for p in ("/opt/homebrew/bin/tailscale", "/usr/local/bin/tai
                   if os.path.exists(p)), "/opt/homebrew/bin/tailscale")
 ME = os.path.realpath(__file__)
 ADMIN = "https://console.tailscale.com/admin/machines"
+
+# Homebrew's tailscaled deletes the Mac's own default route when an exit node is
+# turned off, or Tailscale is disconnected while using one: no internet, even
+# with Tailscale off, until the route is put back. So exit nodes are not offered.
+# Once a release has the fix (https://github.com/tailscale/tailscale/pull/23334),
+# set this to "" to offer them again; everything that uses it, and the repair
+# below, can then go.
+EXIT_NODE_BUG = "https://github.com/tailscale/tailscale/issues/21395"
+EXIT_NODES_BLOCKED = "Turning an exit node off can cut this Mac off from the internet: a bug in the Homebrew Tailscale."
 
 
 def run(*args, timeout=8):
@@ -51,6 +64,81 @@ def read_json(*args):
         return json.loads(out), ""
     except ValueError:
         return None, "could not read tailscale's answer"
+
+
+def ask_mac(*command, feed=None):
+    """What one of macOS's own commands prints ("" if it cannot be run)."""
+    try:
+        r = subprocess.run(command, input=feed, capture_output=True, text=True, timeout=5)
+        return r.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def lost_route():
+    """(interface, router) if the Mac is on a network but its default route is
+    gone, else None. The router is "" if macOS has no record of it.
+
+    macOS keeps its own record of the network in use, which still names the
+    router after something else has deleted the route."""
+    try:
+        r = subprocess.run(["/sbin/route", "-n", "get", "-inet", "default"],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # It exits 0 either way: only what it says tells.
+    if "interface:" in r.stdout or "not in table" not in r.stdout + r.stderr:
+        return None
+    record = ask_mac("/usr/sbin/scutil", feed="show State:/Network/Global/IPv4\n")
+    interface = re.search(r"^\s*PrimaryInterface : (en\d+)\s*$", record, re.M)
+    if not interface:
+        return None  # on no network, or on one that is not ours to repair
+    router = re.search(r"^\s*Router : (\S+)\s*$", record, re.M)
+    try:
+        router = str(ipaddress.IPv4Address(router.group(1))) if router else ""
+    except ValueError:
+        router = ""
+    return interface.group(1), router
+
+
+def repair_command(interface, router):
+    """The command, for root, that brings the default route back."""
+    if router:
+        return "/sbin/route -n add -inet default " + router
+    if ask_mac("/usr/sbin/ipconfig", "getpacket", interface).strip():  # its address came from DHCP
+        return "/usr/sbin/ipconfig set %s DHCP" % interface
+    return ""
+
+
+def repair():
+    lost = lost_route()
+    if not lost:
+        dialog("Nothing to repair: this Mac has its route to the internet.")
+        return
+    command = repair_command(*lost)
+    if not command:
+        dialog("The route to the internet is gone, and macOS has no record of the router. "
+               "Restart the Mac to bring it back.", icon="caution")
+        return
+    script = "do shell script %s with prompt %s with administrator privileges" % (
+        json.dumps(command), json.dumps("Tailscale Menu wants to put back this Mac's route to the internet."))
+    r = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True)
+    if r.returncode != 0:
+        if "-128" not in r.stderr:  # -128: cancelled
+            dialog("That did not work:\n\n" + r.stderr.strip(), icon="caution")
+        return
+    for _ in range(10):  # renewing DHCP takes a moment
+        if not lost_route():
+            return
+        time.sleep(1)
+    dialog("The route to the internet is still missing. Restart the Mac to bring it back.", icon="caution")
+
+
+def exit_node_on():
+    """Whether Tailscale is connected with an exit node set."""
+    prefs, _ = read_json("debug", "prefs")
+    prefs = prefs or {}
+    return bool(prefs.get("WantRunning") and (prefs.get("ExitNodeID") or prefs.get("ExitNodeIP")))
 
 
 def clean(text):
@@ -209,11 +297,30 @@ def condition(status):
     return label, warnings, cut_off, exit_dead
 
 
+def small(text, **first_line):
+    """Small print. A menu is as wide as its longest line, so wrap it."""
+    level = first_line.pop("level", 0)
+    first, *rest = textwrap.wrap(text, 62, break_long_words=False) or [""]
+    line(first, level=level, size=11, **first_line)
+    for more in rest:
+        line(more, level=level, size=11)
+
+
+def repair_lines():
+    line("No Route to the Internet", sfimage="exclamationmark.triangle.fill", sfcolor="#ff9f0a")
+    line("Repair Internet Connection…", action=["repair"], close="true",
+         tooltip="Put back this Mac's default route. Asks for an administrator's password.")
+    print("---")
+
+
 def menu():
+    lost = lost_route()
     status, problem = read_json("status", "--json")
     if status is None:
-        print("| templateImage=%s" % icon(set()))
+        print("| sfimage=exclamationmark.triangle.fill" if lost else "| templateImage=%s" % icon(set()))
         print("---")
+        if lost:
+            repair_lines()
         line("Tailscale is not answering", sfimage="exclamationmark.triangle.fill")
         line(problem, size=11)
         print("---")
@@ -234,7 +341,10 @@ def menu():
     # The icon in the menu bar, after the Mac app's: the logo when connected,
     # an arrow across it when all traffic leaves through an exit node (a cross
     # when that node cannot be reached), every dot faint when off.
-    if not running:
+    # A warning sign when the Mac has lost its route to the internet.
+    if lost:
+        print("| sfimage=exclamationmark.triangle.fill")
+    elif not running:
         print("| templateImage=%s" % icon(set()))
     elif current and current.get("Online") and not (cut_off or exit_dead):
         print("| templateImage=%s" % icon(THROUGH_EXIT_NODE, ARROW))
@@ -243,6 +353,9 @@ def menu():
     else:
         print("| templateImage=%s" % icon(LOGO))
     print("---")
+
+    if lost:
+        repair_lines()
 
     # Connection. The Mac app has a switch here. Tailscale Menu draws a real one
     # for switch=; SwiftBar cannot, and shows the picture of one (a click on
@@ -258,12 +371,8 @@ def menu():
     else:
         line(label, action=["up"],
              image=switch(False), switch="off")
-    # A menu is as wide as its longest line, and these run long: wrap them.
     for warning in warnings:
-        first, *rest = textwrap.wrap(warning, 62, break_long_words=False) or [""]
-        line(first, sfimage="exclamationmark.triangle.fill", sfcolor="#ff9f0a", size=11)
-        for more in rest:
-            line(more, size=11)
+        small(warning, sfimage="exclamationmark.triangle.fill", sfcolor="#ff9f0a")
 
     # Account.
     login = (users.get(str(me.get("UserID"))) or {}).get("LoginName") or ""
@@ -308,8 +417,8 @@ def menu():
         for p in sorted(owners[owner], key=order):
             device(p, 2)
 
-    # Exit nodes.
-    options = [p for p in peers if p.get("ExitNodeOption")]
+    # Exit nodes. While they are blocked, only the one in use (if any) is listed.
+    options = [p for p in peers if p.get("ExitNodeOption") and (p.get("ExitNode") or not EXIT_NODE_BUG)]
     own = sorted((p for p in options if not p.get("Location")), key=name_of)
     hosted = [p for p in options if p.get("Location")]  # Mullvad's, if the add-on is bought
 
@@ -322,9 +431,14 @@ def menu():
     else:
         line("Exit Nodes")
     line("None", level=1, action=["exit", ""], checked="true" if not (current or exit_wanted) else "false")
-    if not options:
+    if EXIT_NODE_BUG:
+        line("---", level=1)
+        small(EXIT_NODES_BLOCKED, level=1)
+        line("About This Bug…", level=1, href=EXIT_NODE_BUG)
+    elif not options:
         line("No Exit Nodes Available", level=1)
-    ok, said = run("exit-node", "suggest")  # "Suggested exit node: lab.example.ts.net."
+    # "Suggested exit node: lab.example.ts.net."
+    ok, said = (False, "") if EXIT_NODE_BUG else run("exit-node", "suggest")
     best = said.splitlines()[0].split(": ")[-1].strip() if ok and said else ""
     for p in options:
         if best and p.get("DNSName") == best:
@@ -404,7 +518,7 @@ def data():
     label, warnings, _, _ = condition(status)
     me = status.get("Self") or {}
     users = status.get("User") or {}
-    ok, said = run("exit-node", "suggest")
+    ok, said = (False, "") if EXIT_NODE_BUG else run("exit-node", "suggest")
     best = said.splitlines()[0].split(": ")[-1].strip() if ok and said else ""
 
     def describe(p, is_self=False):
@@ -438,6 +552,8 @@ def data():
         "on": status.get("BackendState") == "Running",
         "fine": label == "Connected",
         "warnings": warnings,
+        "routeLost": bool(lost_route()),
+        "exitsBlocked": EXIT_NODES_BLOCKED if EXIT_NODE_BUG else "",
         "tailnet": (status.get("CurrentTailnet") or {}).get("Name") or "",
         "version": (status.get("Version") or "").split("-")[0],
         "admin": ADMIN,
@@ -467,13 +583,29 @@ def do(*args):
 SETTINGS = ("exit-node-allow-lan-access", "advertise-exit-node", "shields-up", "accept-dns", "accept-routes")
 
 
+LOSES_ROUTE = ("\n\nAn exit node is on. Turning it off, which this does, can cut this Mac off from the internet "
+               "(a bug in the Homebrew Tailscale). If it does, you will be asked for a password to repair it.")
+
+
 def act(action, args):
+    leaves_exit_node = (bool(EXIT_NODE_BUG) and action in ("down", "logout", "switch", "exit") and exit_node_on())
+    act_on(action, args, LOSES_ROUTE if leaves_exit_node else "")
+    if leaves_exit_node:
+        time.sleep(1)  # the route goes just after tailscale answers
+        if lost_route():
+            repair()
+
+
+def act_on(action, args, caution):
+    """Do it. `caution` is what else to say before cutting anything off."""
     if action == "up":
         do("up")
+    elif action == "repair":
+        repair()
     elif action == "down":
         # Anyone working on this Mac from another machine over Tailscale is cut off by this.
         answer = dialog("Disconnect this Mac from Tailscale?\n\nOther machines will no longer reach it, "
-                        "and it will not reach them, until it is connected again here.",
+                        "and it will not reach them, until it is connected again here." + caution,
                         buttons=("Cancel", "Disconnect"), default="Cancel", icon="caution")
         if answer == "Disconnect":
             do("down")
@@ -481,13 +613,22 @@ def act(action, args):
         subprocess.Popen([TAILSCALE, "login"])  # opens the sign-in page in the browser
     elif action == "logout":
         answer = dialog("Log this Mac out of Tailscale?\n\nIt leaves the tailnet, and someone has to sign in "
-                        "again at this Mac to bring it back.",
+                        "again at this Mac to bring it back." + caution,
                         buttons=("Cancel", "Log Out"), default="Cancel", icon="caution")
         if answer == "Log Out":
             do("logout")
     elif action == "switch" and args:
+        if caution and dialog("Switch to another account?" + caution, buttons=("Cancel", "Switch"),
+                              default="Cancel", icon="caution") != "Switch":
+            return
         do("switch", args[0])
     elif action == "exit":
+        if EXIT_NODE_BUG and args and args[0]:
+            dialog(EXIT_NODES_BLOCKED + "\n\n" + EXIT_NODE_BUG, icon="caution")
+            return
+        if caution and dialog("Turn the exit node off?" + caution, buttons=("Cancel", "Turn Off"),
+                              default="Cancel", icon="caution") != "Turn Off":
+            return
         do("set", "--exit-node=" + (args[0] if args else ""))
     elif action == "set" and len(args) == 2 and args[0] in SETTINGS and args[1] in ("true", "false"):
         if args == ["shields-up", "true"]:

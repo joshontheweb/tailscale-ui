@@ -413,6 +413,8 @@ struct Snapshot: Codable {
     var on = false
     var fine = false
     var warnings: [String] = []
+    var routeLost = false    // the Mac has lost its route to the internet
+    var exitsBlocked = ""    // why exit nodes cannot be turned on, if they cannot
     var tailnet = ""
     var version = ""
     var admin = ""
@@ -517,8 +519,15 @@ struct TailnetView: View {
                 }
             }
             .safeAreaInset(edge: .top, spacing: 0) {
-                TextField(exits ? "Search exit nodes" : "Search devices", text: $search)
-                    .textFieldStyle(.roundedBorder).padding(8)
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField(exits ? "Search exit nodes" : "Search devices", text: $search)
+                        .textFieldStyle(.roundedBorder)
+                    if exits, !tailnet.snapshot.exitsBlocked.isEmpty {
+                        Text(tailnet.snapshot.exitsBlocked)
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(8)
             }
             .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 400)
         } detail: {
@@ -539,6 +548,11 @@ struct ConnectionFooter: View {
     var body: some View {
         let now = tailnet.snapshot
         VStack(alignment: .leading, spacing: 6) {
+            if now.routeLost {
+                Label("No Route to the Internet", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+                Button("Repair Internet Connection…") { tailnet.act(["repair"]) }.font(.caption)
+            }
             ForEach(now.warnings, id: \.self) { warning in
                 Label(warning, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
@@ -579,7 +593,7 @@ struct DeviceRow: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(device.exitNode ? Color.green : .secondary)
-                .disabled(!device.online && !device.exitNode)
+                .disabled(!device.exitNode && (!device.online || !tailnet.snapshot.exitsBlocked.isEmpty))
                 .help(device.exitNode ? "Stop using this exit node" : "Use this exit node")
             }
         }
@@ -643,7 +657,7 @@ struct DeviceDetail: View {
                             Button(device.exitNode ? "Stop Using as Exit Node" : "Use as Exit Node") {
                                 tailnet.act(["exit", device.exitNode ? "" : device.addresses.first ?? ""])
                             }
-                            .disabled(!device.online && !device.exitNode)
+                            .disabled(!device.exitNode && (!device.online || !tailnet.snapshot.exitsBlocked.isEmpty))
                         }
                     }
                     if let answer = tailnet.said[device.id] {
