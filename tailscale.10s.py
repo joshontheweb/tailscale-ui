@@ -1,23 +1,27 @@
 #!/usr/bin/python3
 # <swiftbar.title>Tailscale</swiftbar.title>
-# <swiftbar.desc>A menu for the Homebrew (command-line) Tailscale: connect, exit node, machines.</swiftbar.desc>
+# <swiftbar.desc>A menu for the Homebrew (command-line) Tailscale: laid out like the Mac app's menu.</swiftbar.desc>
 # <swiftbar.hideAbout>true</swiftbar.hideAbout>
 # <swiftbar.hideRunInTerminal>true</swiftbar.hideRunInTerminal>
 # <swiftbar.hideDisablePlugin>true</swiftbar.hideDisablePlugin>
 # <swiftbar.hideSwiftBar>true</swiftbar.hideSwiftBar>
 """SwiftBar plugin for the Homebrew Tailscale, which has no menu of its own.
 
-SwiftBar runs this file every 10 seconds (the "10s" in its name) and draws
-what it prints. A click on a menu line runs this same file with an action
+Tailscale Menu (TailscaleMenu.swift) or SwiftBar runs this file every 10
+seconds and draws what it prints. A click on a menu line runs this same file with an action
 as its arguments (see ACTIONS at the bottom).
 
 It only calls the `tailscale` command. Changing settings works without
 sudo because tailscaled lets members of the Mac's admin group do so.
 """
+import base64
 import json
 import os
+import struct
 import subprocess
 import sys
+import textwrap
+import zlib
 from datetime import datetime, timezone
 
 TAILSCALE = "/opt/homebrew/bin/tailscale"
@@ -58,7 +62,7 @@ def line(text, level=0, action=None, **params):
         parts.append('bash="%s"' % ME)
         parts += ['param%d="%s"' % (i + 1, a) for i, a in enumerate(action)]
         parts += ["terminal=false", "refresh=true"]
-    parts += ['%s="%s"' % (k, v) for k, v in params.items()]
+    parts += ['%s="%s"' % (k, str(v).replace('"', "'")) for k, v in params.items()]
     print("--" * level + clean(text) + (" | " + " ".join(parts) if parts else ""))
 
 
@@ -90,15 +94,109 @@ def ago(stamp):
     return ""
 
 
+def png(pixels, width, height):
+    """A PNG from a list of (red, green, blue, alpha) pixels, row by row."""
+    def chunk(kind, data):
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+    rows = b"".join(b"\0" + b"".join(bytes(p) for p in pixels[y * width:(y + 1) * width])
+                    for y in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + chunk(b"pHYs", struct.pack(">IIB", 5669, 5669, 1))  # 144 dpi: drawn at half size, sharp
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def switch(on, green=True):
+    """A picture of a macOS switch, 26 x 15 points: the knob at the right when
+    on, and the track green then unless told not; grey with the knob at the
+    left when off."""
+    scale, width, height = 2, 52, 30
+    track = (52, 199, 89, 255) if on and green else (142, 142, 147, 255 if on else 140)
+    knob_x = 18.5 if on else 7.5
+    pixels = []
+    for py in range(height):
+        for px in range(width):
+            x, y = (px + 0.5) / scale, (py + 0.5) / scale
+            cover = lambda d: min(1.0, max(0.0, d * scale + 0.5))
+            in_track = cover(7.5 - to_segment(x, y, 7.5, 7.5, 18.5, 7.5))
+            in_knob = cover(6.0 - ((x - knob_x) ** 2 + (y - 7.5) ** 2) ** 0.5)
+            rgb = [round(track[i] + (255 - track[i]) * in_knob) for i in range(3)]
+            alpha = track[3] * in_track
+            pixels.append((*rgb, round(alpha + (255 - alpha) * in_knob * in_track)))
+    return base64.b64encode(png(pixels, width, height)).decode()
+
+
+def to_segment(x, y, ax, ay, bx, by):
+    """How far the point (x, y) is from the line between a and b."""
+    dx, dy = bx - ax, by - ay
+    t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)))
+    return ((x - ax - t * dx) ** 2 + (y - ay - t * dy) ** 2) ** 0.5
+
+
+# Strokes drawn over the dots, as (x1, y1, x2, y2) in points on the icon's 22 x 22.
+ARROW = ((9.0, 17.0, 19.6, 17.0), (19.6, 17.0, 16.2, 13.6), (19.6, 17.0, 16.2, 20.4))
+CROSS = ((11.4, 13.4, 18.2, 20.2), (11.4, 20.2, 18.2, 13.4))
+LOGO = {(1, 0), (1, 1), (1, 2), (2, 1)}
+THROUGH_EXIT_NODE = {(1, 0), (1, 1), (1, 2)}
+BESIDE_CROSS = {(0, 0), (0, 1), (0, 2), (1, 0), (2, 0)}  # the dots the cross leaves room for
+
+
+def icon(lit, strokes=(), shown=None):
+    """The Mac app's menu bar icon, as SwiftBar wants it: Tailscale's nine
+    dots, with those at the (row, column)s in `lit` solid and the rest faint,
+    and `strokes` drawn over them with a gap around, hiding the dots beneath.
+    `shown`, if given, holds the only dots to draw."""
+    scale, size, radius, half = 2, 44, 2.0, 0.85
+    centres = (4.9, 10.9, 17.0)
+    pixels = []
+    for py in range(size):
+        for px in range(size):
+            x, y = (px + 0.5) / scale, (py + 0.5) / scale
+            near = min([to_segment(x, y, *s) for s in strokes] or [99.0])
+            alpha = min(1.0, max(0.0, (half - near) * scale + 0.5))
+            room = min(1.0, max(0.0, (near - half - 1.1) * scale + 0.5))
+            for r, cy in enumerate(centres):
+                for c, cx in enumerate(centres):
+                    if shown is not None and (r, c) not in shown:
+                        continue
+                    edge = (radius - ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5) * scale + 0.5
+                    alpha = max(alpha, min(1.0, max(0.0, edge)) * room * (1.0 if (r, c) in lit else 0.3))
+            pixels.append((0, 0, 0, int(alpha * 255)))
+    return base64.b64encode(png(pixels, size, size)).decode()
+
+
+def accounts():
+    """[(id, account, is_current)] from `tailscale switch --list`."""
+    ok, out = run("switch", "--list")
+    found = []
+    for row in out.splitlines()[1:] if ok else []:
+        cells = row.split()
+        if len(cells) >= 3:
+            found.append((cells[0], cells[-1].rstrip("*"), cells[-1].endswith("*")))
+    return found
+
+
+def device(p, level):
+    """One machine. A click copies its address, as in the Mac app."""
+    addr = address_of(p)
+    label = name_of(p) if p.get("DNSName") else "Shared device (%s)" % addr
+    if p.get("Online"):
+        line(label, level=level, action=["copy", addr], tooltip="Copy " + addr)
+    else:
+        seen = ago(p.get("LastSeen"))
+        line(label, level=level, action=["copy", addr], color="gray",
+             tooltip="Offline%s. Copy %s" % (", last seen " + seen if seen else "", addr))
+
+
 def menu():
     status, problem = read_json("status", "--json")
     if status is None:
-        print("| sfimage=network.slash sfcolor=red")
+        print("| templateImage=%s" % icon(set()))
         print("---")
-        line("Tailscale is not answering")
+        line("Tailscale is not answering", sfimage="exclamationmark.triangle.fill")
         line(problem, size=11)
         print("---")
-        line("Try again", refresh="true")
+        line("Try Again", refresh="true")
         return
 
     prefs, _ = read_json("debug", "prefs")
@@ -106,58 +204,130 @@ def menu():
     state = status.get("BackendState", "")
     running = state == "Running"
     me = status.get("Self") or {}
+    users = status.get("User") or {}
     peers = list((status.get("Peer") or {}).values())
     current = next((p for p in peers if p.get("ExitNode")), None)
     exit_wanted = bool(prefs.get("ExitNodeID") or prefs.get("ExitNodeIP"))
 
-    # The icon in the menu bar.
+    # BackendState stays "Running" when Tailscale is on but reaches nothing, and
+    # the peers' Online is then as old as the last word from the coordination
+    # server. tailscaled's health warnings are the only sign, and come as text.
+    warnings = [clean(w) for w in status.get("Health") or []]
+    said = " ".join(warnings).lower()
+    cut_off = "coordination server" in said or "logged out" in said
+    exit_dead = "exit node" in said and "not responded" in said
+
+    # The icon in the menu bar, after the Mac app's: the logo when connected,
+    # an arrow across it when all traffic leaves through an exit node (a cross
+    # when that node cannot be reached), every dot faint when off.
     if not running:
-        print("| sfimage=network.slash")
-    elif current or exit_wanted:
-        print("| sfimage=network.badge.shield.half.filled sfcolor=#3b82f6")
+        print("| templateImage=%s" % icon(set()))
+    elif current and current.get("Online") and not (cut_off or exit_dead):
+        print("| templateImage=%s" % icon(THROUGH_EXIT_NODE, ARROW))
+    elif current or exit_wanted or cut_off:
+        print("| templateImage=%s" % icon({(1, 0)}, CROSS, BESIDE_CROSS))
     else:
-        print("| sfimage=network")
+        print("| templateImage=%s" % icon(LOGO))
     print("---")
 
-    # Connection.
+    # Connection. The Mac app has a switch here. Tailscale Menu draws a real one
+    # for switch=; SwiftBar cannot, and shows the picture of one (a click on
+    # the line flips it). close=: turning it off asks first, in a dialog.
     if running:
-        line("Connected as %s  (%s)" % (name_of(me), address_of(me)))
-        line("Disconnect…", action=["down"])
+        label = ("Can't Reach Tailscale" if cut_off else
+                 "Exit Node Not Responding" if exit_dead else "Connected")
+        # Green only when it is true: on but reaching nothing, the switch is grey.
+        fine = label == "Connected"
+        line(label, action=["down"], image=switch(True, fine), switch="on", close="true",
+             **({"track": "#34c759"} if fine else {}))
     elif state == "NeedsLogin":
-        line("Not signed in")
-        line("Sign in…", action=["login"])
+        line("Login Required", image=switch(False), switch="off")
+        line("Log In…", action=["login"])
     else:
-        line("Disconnected" if state == "Stopped" else "Tailscale: " + state)
-        line("Connect", action=["up"])
+        line("Not Connected" if state == "Stopped" else state, action=["up"],
+             image=switch(False), switch="off")
+    # A menu is as wide as its longest line, and these run long: wrap them.
+    for warning in warnings:
+        first, *rest = textwrap.wrap(warning, 62, break_long_words=False) or [""]
+        line(first, sfimage="exclamationmark.triangle.fill", sfcolor="#ff9f0a", size=11)
+        for more in rest:
+            line(more, size=11)
+
+    # Account.
+    login = (users.get(str(me.get("UserID"))) or {}).get("LoginName") or ""
+    if state != "NeedsLogin":
+        known = accounts()
+        line(login or (status.get("CurrentTailnet") or {}).get("Name") or "Account")
+        for ident, account, is_current in known:
+            line(account, level=1, action=None if is_current else ["switch", ident],
+                 checked="true" if is_current else "false")
+        if known:
+            line("---", level=1)
+        line("Add Account…", level=1, action=["login"])
+        line("Log Out", level=1, action=["logout"])
     if not running:
         print("---")
-        line("Admin console", href=ADMIN)
+        line("Admin Console…", href=ADMIN)
         return
     print("---")
 
-    # Exit node.
+    # This device, then the others: mine first, then one submenu per other owner.
+    line("This Device: %s (%s)" % (name_of(me), address_of(me)), action=["copy", address_of(me)],
+         tooltip="Copy " + address_of(me))
+    order = lambda p: (not p.get("Online"), name_of(p).lower())
+    devices = [p for p in peers if not p.get("Location")]
+    mine = sorted((p for p in devices if p.get("UserID") == me.get("UserID")), key=order)
+    line("Network Devices")
+    line("My Devices", level=1, size=11)
+    for p in mine:
+        device(p, 1)
+    if not mine:
+        line("None", level=1)
+    owners = {}
+    for p in devices:
+        if p.get("UserID") != me.get("UserID"):
+            who = users.get(str(p.get("UserID"))) or {}
+            owner = "Tagged Devices" if p.get("Tags") else who.get("DisplayName") or who.get("LoginName")
+            owners.setdefault(owner or "Unknown User", []).append(p)
+    if owners:
+        line("---", level=1)
+    for owner in sorted(owners, key=str.lower):
+        line(owner, level=1)
+        for p in sorted(owners[owner], key=order):
+            device(p, 2)
+
+    # Exit nodes.
     options = [p for p in peers if p.get("ExitNodeOption")]
     own = sorted((p for p in options if not p.get("Location")), key=name_of)
     hosted = [p for p in options if p.get("Location")]  # Mullvad's, if the add-on is bought
 
     if current:
-        where = name_of(current)
         loc = current.get("Location") or {}
-        if loc:
-            where = "%s, %s (%s)" % (loc.get("City", "?"), loc.get("Country", "?"), where)
-        line("Exit node: " + where + ("" if current.get("Online") else "  (offline!)"))
+        where = loc.get("City") or name_of(current)
+        line("Exit Node: " + where + ("" if current.get("Online") else " (offline)"))
     elif exit_wanted:
-        line("Exit node: set, but that machine is gone", color="red")
+        line("Exit Node: unknown device (offline)")
     else:
-        line("Exit node: none")
-
+        line("Exit Nodes")
     line("None", level=1, action=["exit", ""], checked="true" if not (current or exit_wanted) else "false")
+    if not options:
+        line("No Exit Nodes Available", level=1)
+    ok, said = run("exit-node", "suggest")  # "Suggested exit node: lab.example.ts.net."
+    best = said.splitlines()[0].split(": ")[-1].strip() if ok and said else ""
+    for p in options:
+        if best and p.get("DNSName") == best:
+            line("Recommended: " + (p.get("Location") or {}).get("City", name_of(p)), level=1,
+                 action=["exit", address_of(p)])
+    if own:
+        line("---", level=1)
+        line("Tailnet Exit Nodes", level=1, size=11)
     for p in own:
-        label = name_of(p) + ("" if p.get("Online") else "  (offline)")
-        line(label, level=1, action=["exit", address_of(p)],
-             checked="true" if p.get("ExitNode") else "false")
+        line(name_of(p) if p.get("Online") else name_of(p) + " (offline)", level=1, action=["exit", address_of(p)],
+             checked="true" if p.get("ExitNode") else "false",
+             **({} if p.get("Online") else {"color": "gray"}))
     if hosted:
         line("---", level=1)
+        line("Location Based Exit Nodes", level=1, size=11)
         countries = {}
         for p in hosted:
             loc = p["Location"]
@@ -173,34 +343,27 @@ def menu():
                 chosen = next((p for p in servers if p.get("ExitNode")), servers[0])
                 line(city, level=2, action=["exit", address_of(chosen)],
                      checked="true" if chosen.get("ExitNode") else "false")
-    if not options:
-        line("No machine offers to be an exit node", level=1)
-
-    if current or exit_wanted:
-        lan = bool(prefs.get("ExitNodeAllowLANAccess"))
-        line("Reach the local network too", action=["lan", "false" if lan else "true"],
-             checked="true" if lan else "false")
+    line("---", level=1)
+    lan = bool(prefs.get("ExitNodeAllowLANAccess"))
+    line("Allow Local Network Access", level=1, action=["set", "exit-node-allow-lan-access", str(not lan).lower()],
+         checked=str(lan).lower())
+    serving = any(r in ("0.0.0.0/0", "::/0") for r in prefs.get("AdvertiseRoutes") or [])
+    line("Run as Exit Node", level=1, action=["set", "advertise-exit-node", str(not serving).lower()],
+         checked=str(serving).lower())
     print("---")
 
-    # Machines. A click copies the address.
-    mine = [p for p in peers if not p.get("Location")]
-    mine.sort(key=lambda p: (not p.get("Online"), name_of(p).lower()))
-    up = sum(1 for p in mine if p.get("Online"))
-    line("Machines: %d of %d online" % (up, len(mine)))
-    for p in mine:
-        addr = address_of(p)
-        shared = not p.get("DNSName")
-        label = ("shared device" if shared else name_of(p)) + "   " + addr
-        if p.get("Online"):
-            line("● " + label, level=1, action=["copy", addr])
-        else:
-            seen = ago(p.get("LastSeen"))
-            line("○ " + label + ("   " + seen if seen else ""), level=1,
-                 action=["copy", addr], color="gray")
-    print("---")
-    line("Admin console", href=ADMIN)
-    line("Refresh", refresh="true")
-    line("Tailscale " + (status.get("Version") or "").split("-")[0], size=11)
+    # Settings, as in the Mac app's menu.
+    line("Settings")
+    for label, flag, on in (
+            ("Allow Incoming Connections", "shields-up", not prefs.get("ShieldsUp")),
+            ("Use Tailscale DNS Settings", "accept-dns", bool(prefs.get("CorpDNS"))),
+            ("Use Tailscale Subnets", "accept-routes", bool(prefs.get("RouteAll")))):
+        # "Allow incoming" is the opposite of the shields-up setting.
+        turn_on = not on
+        value = (not turn_on) if flag == "shields-up" else turn_on
+        line(label, level=1, action=["set", flag, str(value).lower()], checked=str(on).lower())
+    line("Admin Console…", href=ADMIN)
+    line("Tailscale v" + (status.get("Version") or "").split("-")[0], size=11)
 
 
 # What a click does.
@@ -222,6 +385,9 @@ def do(*args):
     return ok
 
 
+SETTINGS = ("exit-node-allow-lan-access", "advertise-exit-node", "shields-up", "accept-dns", "accept-routes")
+
+
 def act(action, args):
     if action == "up":
         do("up")
@@ -234,12 +400,30 @@ def act(action, args):
             do("down")
     elif action == "login":
         subprocess.Popen([TAILSCALE, "login"])  # opens the sign-in page in the browser
+    elif action == "logout":
+        answer = dialog("Log this Mac out of Tailscale?\n\nIt leaves the tailnet, and someone has to sign in "
+                        "again at this Mac to bring it back.",
+                        buttons=("Cancel", "Log Out"), default="Cancel", icon="caution")
+        if answer == "Log Out":
+            do("logout")
+    elif action == "switch" and args:
+        do("switch", args[0])
     elif action == "exit":
         do("set", "--exit-node=" + (args[0] if args else ""))
-    elif action == "lan":
-        do("set", "--exit-node-allow-lan-access=" + ("true" if args and args[0] == "true" else "false"))
+    elif action == "set" and len(args) == 2 and args[0] in SETTINGS and args[1] in ("true", "false"):
+        if args == ["shields-up", "true"]:
+            # Anyone working on this Mac from another machine over Tailscale is cut off by this.
+            answer = dialog("Stop allowing incoming connections?\n\nOther machines will no longer reach "
+                            "this Mac over Tailscale (screen sharing, ssh) until this is turned back on here.",
+                            buttons=("Cancel", "Stop Allowing"), default="Cancel", icon="caution")
+            if answer != "Stop Allowing":
+                return
+        do("set", "--%s=%s" % (args[0], args[1]))
     elif action == "copy" and args:
         subprocess.run(["/usr/bin/pbcopy"], input=args[0], text=True)
+        # The Mac app says so in a notification.
+        subprocess.run(["/usr/bin/osascript", "-e", 'display notification %s with title "Tailscale"'
+                        % json.dumps("Copied %s to the Clipboard." % args[0])])
 
 
 if __name__ == "__main__":
