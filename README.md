@@ -1,42 +1,82 @@
-# Tailscale menu
+# Tailscale Menu
 
-Josh's Mac mini runs the Homebrew Tailscale (so it joins the tailnet at boot, before
-anyone logs in), which has no menu bar icon. This is one for it, made to look
-and work like the Mac app's menu.
+A menu bar menu for the Homebrew (command-line) Tailscale on macOS, made to
+look and work like the Tailscale Mac app's menu.
 
-- `TailscaleMenu.swift`: Tailscale Menu, a small menu bar app. Every 10 seconds
-  it runs the script below and shows the menu the script prints. It is its own
-  app, not a [SwiftBar](https://swiftbar.app) plugin, because the Mac app's
-  Connected line is a real switch and SwiftBar can only draw text and pictures.
-- `tailscale.10s.py`: prints the menu, in SwiftBar's format; a click
-  runs it again with an action (`up`, `down`, `exit ADDRESS`, `set FLAG true|false`,
-  `copy ADDRESS`, `switch ID`, `login`, `logout`). It only calls
-  `/opt/homebrew/bin/tailscale`, without sudo (tailscaled accepts changes from
-  the Mac's admin group).
-- The menu follows the Mac app's: Connected, with a switch, the
-  account, This Device, Network Devices (mine, then a submenu per other owner;
-  a click copies the address), Exit Nodes (with the recommended one, Allow Local
-  Network Access and Run as Exit Node), Settings (incoming connections, DNS, subnets), Admin Console.
-- The icon is drawn after the Mac app's: Tailscale's nine dots, as the logo
-  when connected, with an arrow across them while an exit node is in use (a
-  cross if that node cannot be reached), and all faint when off.
-- Labels are the Mac app's own (read from Tailscale.app 1.106.4's strings).
-  Copying an address posts "Copied … to the Clipboard." as the app does.
-- Unlike the Mac app, it asks before the three things that cut this Mac off
-  from someone working on it remotely: disconnecting, logging out, and
-  refusing incoming connections.
+The Homebrew Tailscale runs `tailscaled` as a system service, so a Mac joins
+the tailnet at boot, before anyone logs in. That suits a headless or shared
+machine, but it has no menu bar icon. This is one for it.
+
+Not affiliated with or endorsed by Tailscale.
+
+## What it does
+
+- **Connected**, with a switch: on, off, or log in. The switch is green only
+  when Tailscale is really connected. If it is on but cannot reach the
+  coordination server, or the exit node has stopped responding, the line says
+  so, and Tailscale's own health warnings are listed under it.
+- **Account**: switch between accounts, add one, log out.
+- **This Device** and **Network Devices**: your own machines first, then a
+  submenu per other owner. Offline ones are grey, with when they were last
+  seen. A click copies the address.
+- **Exit Nodes**: pick one (with the recommended one), Allow Local Network
+  Access, Run as Exit Node.
+- **Settings**: incoming connections, DNS, subnets.
+- **Admin Console**.
+- The icon is Tailscale's nine dots: the logo when connected, an arrow across
+  them while an exit node is in use (a cross if it cannot be reached), and all
+  faint when off.
+- Unlike the Mac app, it asks before the three things that can cut the Mac off
+  from someone working on it remotely: disconnecting, logging out, and refusing
+  incoming connections.
+
+## Requirements
+
+- macOS 14 or later, on Apple silicon. The path to `tailscale` is set to
+  `/opt/homebrew/bin/tailscale` at the top of `tailscale.10s.py`; change it for
+  an Intel Mac (`/usr/local/bin/tailscale`).
+- Tailscale from Homebrew, running as a service:
+
+      brew install tailscale
+      sudo brew services start tailscale
+
+- An account in the Mac's admin group. The menu calls `tailscale` without
+  sudo, which `tailscaled` accepts from admins.
+- Xcode or its command line tools (`xcode-select --install`), for `swiftc` and
+  `/usr/bin/python3`.
 
 ## Install
 
+    git clone https://github.com/joshontheweb/tailscale-ui.git
+    cd tailscale-ui
     ./install.sh
 
-It builds the app (needs Xcode's `swiftc`), puts it in `~/Applications`, and
-adds a login entry (`~/Library/LaunchAgents/local.tailscale-menu.plist`). Run
-it again after changing either file; `./install.sh uninstall` removes it.
-`TailscaleMenu --dump tailscale.10s.py` prints the menu without showing it.
+It builds the app, puts it in `~/Applications`, and adds a login entry
+(`~/Library/LaunchAgents/local.tailscale-menu.plist`) so it starts at login.
+Run it again after changing either source file. `./install.sh uninstall`
+removes the app and its login entry.
 
-The script still works as a SwiftBar plugin (link it into SwiftBar's plugin
-folder); there the switch is a picture, and a click on the line flips it.
+## How it works
 
-Not checked: the Mullvad part of the exit-node menu (no such nodes on the
-tailnet to test with), and switching between accounts (only one is signed in).
+- `tailscale.10s.py` prints the menu as text, in
+  [SwiftBar](https://swiftbar.app)'s plugin format. A click on a line runs the
+  script again with an action (`up`, `down`, `exit ADDRESS`,
+  `set FLAG true|false`, `copy ADDRESS`, `switch ID`, `login`, `logout`). It
+  only ever calls the `tailscale` command.
+- `TailscaleMenu.swift` is a small menu bar app that runs the script every 10
+  seconds and draws what it prints. It exists because SwiftBar can only put
+  text and pictures in a menu, and the Connected line should be a switch that
+  flips in place.
+- `TailscaleMenu --dump tailscale.10s.py` prints the menu it would show and
+  exits, for checking a change without opening the menu.
+
+The script also works as a plain SwiftBar plugin: link it into SwiftBar's
+plugin folder. There the switch is a picture, and a click on the line flips it.
+
+## Not tested
+
+- The Mullvad part of the exit-node menu (needs the Mullvad add-on).
+- Switching between accounts (written against one signed-in account).
+- Intel Macs.
+
+Menu labels follow the Tailscale Mac app, version 1.106.4.
