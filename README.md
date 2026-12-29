@@ -24,6 +24,8 @@ Not affiliated with or endorsed by Tailscale.
 - **Exit Nodes**: pick one (with the recommended one), Allow Local Network
   Access, Run as Exit Node.
 - **Settings**: incoming connections, DNS, subnets.
+- **Open Tailscale Window…**: a window, after the Mac app's, for looking
+  through the tailnet (below).
 - **Admin Console**.
 - The icon is Tailscale's nine dots: the logo when connected, an arrow across
   them while an exit node is in use (a cross if it cannot be reached), and all
@@ -31,6 +33,23 @@ Not affiliated with or endorsed by Tailscale.
 - Unlike the Mac app, it asks before the three things that can cut the Mac off
   from someone working on it remotely: disconnecting, logging out, and refusing
   incoming connections.
+
+## The window
+
+![The window: Devices and Exit Nodes in a sidebar, a searchable list of machines, and the selected machine's details](window.png)
+
+- **Devices**: every machine you can reach, searchable by name, address,
+  owner, OS or tag. Selecting one shows its addresses and MagicDNS name (each
+  with a copy button), owner, OS, how traffic reaches it right now (direct or
+  relayed), tags and key expiry.
+- **Ping** a machine, or **send it files** with Taildrop: the Send File…
+  button, or drop files on its details.
+- **Exit Nodes**: searchable, with the recommended one marked. The play button
+  sends all traffic through a node; stop ends that.
+- The foot of the sidebar shows the connection and any of Tailscale's health
+  warnings.
+
+The Mac app's mini player and its debug window are not here.
 
 ## Requirements
 
@@ -69,6 +88,9 @@ removes the app and its login entry.
   seconds and draws what it prints. It exists because SwiftBar can only put
   text and pictures in a menu, and the Connected line should be a switch that
   flips in place.
+- The window draws what `tailscale.10s.py data` prints (the tailnet as JSON),
+  and its buttons run the script's actions too (`ping ADDRESS`,
+  `send ADDRESS FILE…`).
 - `TailscaleMenu --dump tailscale.10s.py` prints the menu it would show and
   exits, for checking a change without opening the menu.
 
@@ -79,6 +101,7 @@ plugin folder. There the switch is a picture, and a click on the line flips it.
 
 - The Mullvad part of the exit-node menu (needs the Mullvad add-on).
 - Switching between accounts (written against one signed-in account).
+- Sending files with Taildrop from the window.
 - Intel Macs: nothing in it is specific to Apple silicon, but it has not been run on one.
 
 Menu labels follow the Tailscale Mac app, version 1.106.4.

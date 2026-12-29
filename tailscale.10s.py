@@ -191,6 +191,24 @@ def device(p, level):
              tooltip="Offline%s. Copy %s" % (", last seen " + seen if seen else "", addr))
 
 
+def condition(status):
+    """(label, warnings, cut_off, exit_dead): what to call the connection.
+
+    BackendState stays "Running" when Tailscale is on but reaches nothing, and
+    the peers' Online is then as old as the last word from the coordination
+    server. tailscaled's health warnings are the only sign, and come as text."""
+    warnings = [clean(w) for w in status.get("Health") or []]
+    said = " ".join(warnings).lower()
+    cut_off = "coordination server" in said or "logged out" in said
+    exit_dead = "exit node" in said and "not responded" in said
+    state = status.get("BackendState", "")
+    if state == "Running":
+        label = "Can't Reach Tailscale" if cut_off else "Exit Node Not Responding" if exit_dead else "Connected"
+    else:
+        label = {"NeedsLogin": "Login Required", "Stopped": "Not Connected"}.get(state, state)
+    return label, warnings, cut_off, exit_dead
+
+
 def menu():
     status, problem = read_json("status", "--json")
     if status is None:
@@ -211,14 +229,7 @@ def menu():
     peers = list((status.get("Peer") or {}).values())
     current = next((p for p in peers if p.get("ExitNode")), None)
     exit_wanted = bool(prefs.get("ExitNodeID") or prefs.get("ExitNodeIP"))
-
-    # BackendState stays "Running" when Tailscale is on but reaches nothing, and
-    # the peers' Online is then as old as the last word from the coordination
-    # server. tailscaled's health warnings are the only sign, and come as text.
-    warnings = [clean(w) for w in status.get("Health") or []]
-    said = " ".join(warnings).lower()
-    cut_off = "coordination server" in said or "logged out" in said
-    exit_dead = "exit node" in said and "not responded" in said
+    label, warnings, cut_off, exit_dead = condition(status)
 
     # The icon in the menu bar, after the Mac app's: the logo when connected,
     # an arrow across it when all traffic leaves through an exit node (a cross
@@ -237,17 +248,15 @@ def menu():
     # for switch=; SwiftBar cannot, and shows the picture of one (a click on
     # the line flips it). close=: turning it off asks first, in a dialog.
     if running:
-        label = ("Can't Reach Tailscale" if cut_off else
-                 "Exit Node Not Responding" if exit_dead else "Connected")
         # Green only when it is true: on but reaching nothing, the switch is grey.
         fine = label == "Connected"
         line(label, action=["down"], image=switch(True, fine), switch="on", close="true",
              **({"track": "#34c759"} if fine else {}))
     elif state == "NeedsLogin":
-        line("Login Required", image=switch(False), switch="off")
+        line(label, image=switch(False), switch="off")
         line("Log In…", action=["login"])
     else:
-        line("Not Connected" if state == "Stopped" else state, action=["up"],
+        line(label, action=["up"],
              image=switch(False), switch="off")
     # A menu is as wide as its longest line, and these run long: wrap them.
     for warning in warnings:
@@ -365,8 +374,75 @@ def menu():
         turn_on = not on
         value = (not turn_on) if flag == "shields-up" else turn_on
         line(label, level=1, action=["set", flag, str(value).lower()], checked=str(on).lower())
+    if os.environ.get("TAILSCALE_MENU"):
+        line("Open Tailscale Window…", window="true")
     line("Admin Console…", href=ADMIN)
     line("Tailscale v" + (status.get("Version") or "").split("-")[0], size=11)
+
+
+# What Tailscale Menu's window shows.
+
+def connection(p):
+    """How traffic reaches a machine right now."""
+    if not p.get("Online"):
+        return ""
+    if not p.get("Active"):
+        return "Idle"
+    if p.get("CurAddr"):
+        return "Direct, at " + p["CurAddr"]
+    if p.get("Relay"):
+        return "Relayed through " + p["Relay"]
+    return ""
+
+
+def data():
+    """Print the tailnet as JSON: the connection, and every machine."""
+    status, problem = read_json("status", "--json")
+    if status is None:
+        print(json.dumps({"problem": problem}))
+        return
+    label, warnings, _, _ = condition(status)
+    me = status.get("Self") or {}
+    users = status.get("User") or {}
+    ok, said = run("exit-node", "suggest")
+    best = said.splitlines()[0].split(": ")[-1].strip() if ok and said else ""
+
+    def describe(p, is_self=False):
+        who = users.get(str(p.get("UserID"))) or {}
+        loc = p.get("Location") or {}
+        return {
+            "id": p.get("ID") or p.get("PublicKey") or address_of(p),
+            "name": name_of(p) if p.get("DNSName") else "Shared device",
+            "dns": (p.get("DNSName") or "").rstrip("."),
+            "addresses": p.get("TailscaleIPs") or [],
+            "os": p.get("OS") or "",
+            "owner": "Tagged Devices" if p.get("Tags") else who.get("DisplayName") or who.get("LoginName") or "",
+            "mine": not p.get("Tags") and p.get("UserID") == me.get("UserID"),
+            "isSelf": is_self,
+            "online": bool(p.get("Online")),
+            "lastSeen": "" if p.get("Online") else ago(p.get("LastSeen")),
+            "connection": "" if is_self else connection(p),
+            "tags": p.get("Tags") or [],
+            "expires": (p.get("KeyExpiry") or "")[:10],
+            "exitOption": bool(p.get("ExitNodeOption")),
+            "exitNode": bool(p.get("ExitNode")),
+            "recommended": bool(best) and p.get("DNSName") == best,
+            "city": loc.get("City") or "",
+            "country": loc.get("Country") or "",
+        }
+
+    peers = sorted((status.get("Peer") or {}).values(), key=lambda p: (not p.get("Online"), name_of(p).lower()))
+    print(json.dumps({
+        "problem": "",
+        "label": label,
+        "on": status.get("BackendState") == "Running",
+        "fine": label == "Connected",
+        "warnings": warnings,
+        "tailnet": (status.get("CurrentTailnet") or {}).get("Name") or "",
+        "version": (status.get("Version") or "").split("-")[0],
+        "admin": ADMIN,
+        "devices": [describe(me, True)] + [describe(p) for p in peers],
+    }))
 
 
 # What a click does.
@@ -422,6 +498,20 @@ def act(action, args):
             if answer != "Stop Allowing":
                 return
         do("set", "--%s=%s" % (args[0], args[1]))
+    elif action == "data":
+        data()
+    elif action == "ping" and args:
+        # The window shows what this prints.
+        ok, out = run("ping", "--c", "1", "--timeout", "5s", args[0], timeout=10)
+        # One ping over a relay also ends "direct connection not established": show the pong.
+        said = out.splitlines()
+        print(next((row for row in said if row.startswith("pong")), said[-1] if said else "No answer"))
+    elif action == "send" and len(args) > 1:
+        # Taildrop. The window shows what this prints.
+        ok, out = run("file", "cp", *args[1:], args[0] + ":", timeout=600)
+        count = len(args) - 1
+        print("Sent %d file%s." % (count, "" if count == 1 else "s") if ok
+              else "Could not send: " + (out or "no reason given"))
     elif action == "copy" and args:
         subprocess.run(["/usr/bin/pbcopy"], input=args[0], text=True)
         # The Mac app says so in a notification.

@@ -7,10 +7,15 @@
 // same lines and understands two more settings on a line:
 //   switch=on|off   draw the line as a switch; flipping it runs the line's action
 //   close=true      close the menu before running the action (it shows a dialog)
+//   window=true     the line opens the window
+//
+// The window (at the end of this file) lists the tailnet's machines and exit
+// nodes, after the Mac app's: search, a machine's details, ping, Taildrop.
+// It draws what `tailscale.10s.py data` prints, as the menu draws the rest.
 //
 // Build and install with ./install.sh. `TailscaleMenu --dump [script]` prints
 // the menu it would show and exits.
-import AppKit
+import SwiftUI
 
 let refreshEvery: TimeInterval = 10
 
@@ -28,7 +33,9 @@ struct Line {
         while let p = params["param\(n)"] { args.append(p); n += 1 }
         return args
     }
-    var hasAction: Bool { params["bash"] != nil || params["href"] != nil || params["refresh"] == "true" }
+    var hasAction: Bool {
+        params["bash"] != nil || params["href"] != nil || params["refresh"] == "true" || params["window"] == "true"
+    }
 }
 
 /// `key=value key="two words"` -> [key: value]
@@ -188,6 +195,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lines: [Line] = []
     var menuIsOpen = false
     weak var switchRow: SwitchRow?
+    var window: NSWindow?
+    lazy var tailnet = Tailnet(script: script)
 
     init(script: String) { self.script = script }
 
@@ -195,6 +204,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = NSImage(systemSymbolName: "network", accessibilityDescription: "Tailscale")
         statusItem = item
+        NSApp.mainMenu = mainMenu()
         refresh()
         let timer = Timer(timeInterval: refreshEvery, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(timer, forMode: .common)  // .common: keeps ticking while the menu is open
@@ -221,6 +231,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.title = header?.title ?? ""
             button.setAccessibilityLabel("Tailscale")
         }
+        if window?.isVisible == true { tailnet.refresh() }
         if menuIsOpen {
             // Rebuilding a menu while it is open makes it jump; only move the switch.
             if let row = switchRow, let line = body.first(where: { $0.params["switch"] != nil }) { row.show(line) }
@@ -290,7 +301,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func act(_ line: Line) {
         if line.params["close"] == "true" { statusItem?.menu?.cancelTracking() }
-        if let href = line.params["href"], let url = URL(string: href) {
+        if line.params["window"] == "true" {
+            openWindow()
+        } else if let href = line.params["href"], let url = URL(string: href) {
             NSWorkspace.shared.open(url)
         } else if let command = line.command {
             DispatchQueue.global(qos: .userInitiated).async {
@@ -300,6 +313,42 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             refresh()
         }
+    }
+
+    func openWindow() {
+        if window == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 560),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                             backing: .buffered, defer: false)
+            w.title = "Tailscale"
+            w.contentViewController = NSHostingController(rootView: TailnetView(tailnet: tailnet))
+            w.setContentSize(NSSize(width: 900, height: 560))
+            w.isReleasedWhenClosed = false
+            w.center()
+            w.setFrameAutosaveName("Tailnet")
+            window = w
+        }
+        tailnet.refresh()
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Never seen (the app has no Dock icon), but it is what gives the window
+    /// Command-W, and its search field Command-C, -V, -X and -A.
+    func mainMenu() -> NSMenu {
+        let main = NSMenu()
+        func add(_ title: String, _ items: [(String, Selector, String)]) {
+            let sub = NSMenu(title: title)
+            for (name, action, key) in items { sub.addItem(withTitle: name, action: action, keyEquivalent: key) }
+            let top = NSMenuItem()
+            top.submenu = sub
+            main.addItem(top)
+        }
+        add("Tailscale Menu", [("Quit Tailscale Menu", #selector(NSApplication.terminate(_:)), "q")])
+        add("Edit", [("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"),
+                     ("Paste", #selector(NSText.paste(_:)), "v"), ("Select All", #selector(NSText.selectAll(_:)), "a")])
+        add("Window", [("Close", #selector(NSWindow.performClose(_:)), "w")])
+        return main
     }
 
     func menuWillOpen(_ menu: NSMenu) { menuIsOpen = true }
@@ -316,10 +365,302 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
+        p.environment = ProcessInfo.processInfo.environment.merging(["TAILSCALE_MENU": "1"]) { $1 }
         do { try p.run() } catch { return nil }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         return String(data: data, encoding: .utf8)
+    }
+}
+
+// The window.
+
+struct Device: Codable, Identifiable {
+    var id: String
+    var name: String
+    var dns: String
+    var addresses: [String]
+    var os: String
+    var owner: String
+    var mine: Bool
+    var isSelf: Bool
+    var online: Bool
+    var lastSeen: String
+    var connection: String
+    var tags: [String]
+    var expires: String
+    var exitOption: Bool
+    var exitNode: Bool
+    var recommended: Bool
+    var city: String
+    var country: String
+
+    var status: String {
+        if isSelf { return "This device" }
+        if online { return "Connected" }
+        return lastSeen.isEmpty ? "Offline" : "Offline, last seen " + lastSeen
+    }
+    func matches(_ search: String) -> Bool {
+        search.isEmpty || ([name, dns, owner, os, city, country] + addresses + tags)
+            .contains { $0.localizedCaseInsensitiveContains(search) }
+    }
+}
+
+/// What `tailscale.10s.py data` prints.
+struct Snapshot: Codable {
+    var problem = ""
+    var label = ""
+    var on = false
+    var fine = false
+    var warnings: [String] = []
+    var tailnet = ""
+    var version = ""
+    var admin = ""
+    var devices: [Device] = []
+}
+
+final class Tailnet: ObservableObject {
+    let script: String
+    @Published var snapshot = Snapshot()
+    @Published var said: [String: String] = [:]  // what the last ping or send to a machine answered, by its id
+
+    init(script: String) { self.script = script }
+
+    /// Run the script with an action, off the main thread; `then` gets what it printed.
+    func run(_ action: [String], then: @escaping (String) -> Void = { _ in }) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let out = (Controller.run([self.script] + action) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async { then(out) }
+        }
+    }
+
+    func refresh() {
+        run(["data"]) { out in
+            if let new = try? JSONDecoder().decode(Snapshot.self, from: Data(out.utf8)) {
+                self.snapshot = new
+            } else {
+                self.snapshot = Snapshot(problem: out.isEmpty ? "The menu script printed nothing" : out)
+            }
+        }
+    }
+
+    /// An action that changes something: run it, then read the tailnet again.
+    func act(_ action: [String]) { run(action) { _ in self.refresh() } }
+
+    func ping(_ device: Device) {
+        guard let address = device.addresses.first else { return }
+        said[device.id] = "Pinging…"
+        run(["ping", address]) { self.said[device.id] = $0.isEmpty ? "No answer" : $0 }
+    }
+
+    func send(_ files: [URL], to device: Device) {
+        guard let address = device.addresses.first, !files.isEmpty else { return }
+        said[device.id] = files.count == 1 ? "Sending \(files[0].lastPathComponent)…" : "Sending \(files.count) files…"
+        run(["send", address] + files.map(\.path)) { self.said[device.id] = $0 }
+    }
+}
+
+struct TailnetView: View {
+    @ObservedObject var tailnet: Tailnet
+    @State private var section: String? = "devices"
+    @State private var chosen: String?
+    @State private var search = ""
+
+    var exits: Bool { section == "exits" }
+
+    /// The middle column: the machines of this section that match the search, under headings.
+    var groups: [(title: String, devices: [Device])] {
+        let all = tailnet.snapshot.devices.filter { $0.matches(search) }
+        var out: [(String, [Device])] = []
+        func add(_ title: String, _ devices: [Device]) { if !devices.isEmpty { out.append((title, devices)) } }
+        if exits {
+            let nodes = all.filter(\.exitOption)
+            add("Tailnet Exit Nodes", nodes.filter { $0.country.isEmpty })
+            for country in Set(nodes.map(\.country)).subtracting([""]).sorted() {
+                add(country, nodes.filter { $0.country == country }.sorted { ($0.city, $0.name) < ($1.city, $1.name) })
+            }
+        } else {
+            let machines = all.filter { $0.country.isEmpty }
+            add("This Device", machines.filter(\.isSelf))
+            add("My Devices", machines.filter { $0.mine && !$0.isSelf })
+            let others = machines.filter { !$0.mine }
+            for owner in Set(others.map(\.owner)).sorted() {
+                add(owner.isEmpty ? "Unknown User" : owner, others.filter { $0.owner == owner })
+            }
+        }
+        return out
+    }
+
+    var body: some View {
+        NavigationSplitView {
+            List(selection: $section) {
+                Label("Devices", systemImage: "laptopcomputer").tag("devices")
+                Label("Exit Nodes", systemImage: "globe").tag("exits")
+            }
+            .safeAreaInset(edge: .bottom) { ConnectionFooter(tailnet: tailnet) }
+            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 260)
+        } content: {
+            Group {
+                if !tailnet.snapshot.problem.isEmpty {
+                    Text(tailnet.snapshot.problem).foregroundStyle(.secondary).padding()
+                } else if groups.isEmpty {
+                    Text(search.isEmpty ? (exits ? "No Exit Nodes Available" : "No devices") : "Nothing matches “\(search)”")
+                        .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(selection: $chosen) {
+                        ForEach(groups, id: \.title) { group in
+                            Section(group.title) {
+                                ForEach(group.devices) { DeviceRow(device: $0, exits: exits, tailnet: tailnet).tag($0.id) }
+                            }
+                        }
+                    }
+                }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                TextField(exits ? "Search exit nodes" : "Search devices", text: $search)
+                    .textFieldStyle(.roundedBorder).padding(8)
+            }
+            .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 400)
+        } detail: {
+            if let device = tailnet.snapshot.devices.first(where: { $0.id == chosen }) {
+                DeviceDetail(device: device, tailnet: tailnet)
+            } else {
+                Text(exits ? "Select an exit node" : "Select a device").foregroundStyle(.secondary)
+            }
+        }
+        .frame(minWidth: 760, minHeight: 420)
+    }
+}
+
+/// At the foot of the sidebar: the connection, and Tailscale's warnings about it.
+struct ConnectionFooter: View {
+    @ObservedObject var tailnet: Tailnet
+
+    var body: some View {
+        let now = tailnet.snapshot
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(now.warnings, id: \.self) { warning in
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 6) {
+                Circle().fill(now.fine ? Color.green : now.on ? .orange : .gray).frame(width: 8, height: 8)
+                Text(now.label.isEmpty ? "Tailscale" : now.label).font(.callout.weight(.medium))
+            }
+            if !now.tailnet.isEmpty { Text(now.tailnet).font(.caption).foregroundStyle(.secondary) }
+            if let url = URL(string: now.admin), !now.admin.isEmpty {
+                Button("Admin Console…") { NSWorkspace.shared.open(url) }.buttonStyle(.link).font(.caption)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct DeviceRow: View {
+    let device: Device
+    let exits: Bool
+    @ObservedObject var tailnet: Tailnet
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle().fill(device.online ? Color.green : .gray.opacity(0.4)).frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(exits && !device.city.isEmpty ? device.city : device.name)
+                Text(exits ? (device.recommended ? "Recommended" : device.city.isEmpty ? device.status : device.name)
+                           : (device.addresses.first ?? ""))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if exits {
+                // As in the Mac app: play to send all traffic through it, stop to stop.
+                Button { tailnet.act(["exit", device.exitNode ? "" : device.addresses.first ?? ""]) } label: {
+                    Image(systemName: device.exitNode ? "stop.fill" : "play.fill")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(device.exitNode ? Color.green : .secondary)
+                .disabled(!device.online && !device.exitNode)
+                .help(device.exitNode ? "Stop using this exit node" : "Use this exit node")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+struct DeviceDetail: View {
+    let device: Device
+    @ObservedObject var tailnet: Tailnet
+
+    /// (label, value, can be copied)
+    var fields: [(String, String, Bool)] {
+        var out: [(String, String, Bool)] = device.addresses.map { ("Address", $0, true) }
+        func add(_ label: String, _ value: String, copy: Bool = false) { if !value.isEmpty { out.append((label, value, copy)) } }
+        add("MagicDNS Name", device.dns, copy: true)
+        add("Owner", device.owner)
+        add("OS", device.os)
+        add("Connection", device.connection)
+        add("Tags", device.tags.joined(separator: ", "))
+        add("Key Expires", device.expires)
+        add("Location", [device.city, device.country].filter { !$0.isEmpty }.joined(separator: ", "))
+        return out
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(device.name).font(.title2.bold())
+                    HStack(spacing: 6) {
+                        Circle().fill(device.online ? Color.green : .gray.opacity(0.4)).frame(width: 8, height: 8)
+                        Text(device.status).foregroundStyle(.secondary)
+                    }
+                }
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
+                    ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
+                        GridRow {
+                            Text(field.0).foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                Text(field.1).textSelection(.enabled)
+                                if field.2 {
+                                    Button { tailnet.run(["copy", field.1]) } label: { Image(systemName: "doc.on.doc") }
+                                        .buttonStyle(.borderless).help("Copy " + field.1)
+                                }
+                            }
+                        }
+                    }
+                }
+                if !device.isSelf {
+                    HStack {
+                        Button("Ping") { tailnet.ping(device) }.disabled(!device.online)
+                        Button("Send File…") {
+                            let panel = NSOpenPanel()
+                            panel.allowsMultipleSelection = true
+                            panel.prompt = "Send"
+                            if panel.runModal() == .OK { tailnet.send(panel.urls, to: device) }
+                        }
+                        .disabled(!device.online)
+                        if device.exitOption {
+                            Button(device.exitNode ? "Stop Using as Exit Node" : "Use as Exit Node") {
+                                tailnet.act(["exit", device.exitNode ? "" : device.addresses.first ?? ""])
+                            }
+                            .disabled(!device.online && !device.exitNode)
+                        }
+                    }
+                    if let answer = tailnet.said[device.id] {
+                        Text(answer).font(.callout).textSelection(.enabled)
+                    }
+                    Text("Drop files here to send them to \(device.name) with Taildrop.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .dropDestination(for: URL.self) { files, _ in
+            guard !device.isSelf, device.online else { return false }
+            tailnet.send(files.filter(\.isFileURL), to: device)
+            return true
+        }
     }
 }
 
